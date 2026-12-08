@@ -15,6 +15,9 @@
 #
 # Other commands:   --status   what is set up now        --remove   undo it (Caddy itself stays)
 #
+# It also opens Caddy's ports (443 and 80) in the host's firewall (firewalld on Rocky, or ufw) and,
+# where SELinux is enforcing, lets Caddy connect on to ControlYard. --remove closes only what it opened.
+#
 # Options:
 #   --name NAME        the address people open: a DNS name, or this host's IP (asked if not given)
 #   --kit DIR          ControlYard's folder, if it isn't /opt/controlyard or /opt/ics-ranges
@@ -197,6 +200,59 @@ put_cert_files() {   # --cert CERT,KEY: copied where Caddy (its own user) may re
     mkdir -p /etc/caddy/controlyard && cp "$c" /etc/caddy/controlyard/cert.pem && cp "$k" /etc/caddy/controlyard/key.pem
     chown -R caddy: /etc/caddy/controlyard 2>/dev/null; chmod 700 /etc/caddy/controlyard; chmod 600 /etc/caddy/controlyard/*.pem
 }
+# ------------------------------------------------------------------ firewall and SELinux (Rocky, RHEL, or ufw)
+# What this script opens is written down, so --remove closes exactly that and nothing else.
+STATE="$(dirname "$CADDYFILE")/controlyard-opened"
+noted() { [[ -f $STATE ]] && grep -qxF "$1" "$STATE"; }
+note() { noted "$1" || { mkdir -p "$(dirname "$STATE")"; echo "$1" >>"$STATE"; }; }
+fw_kind() {   # which firewall is active on this host
+    if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then echo firewalld
+    elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then echo ufw
+    else echo none; fi
+}
+open_firewall() {   # Caddy is an ordinary program: the host's firewall applies to it (unlike Docker's ports)
+    local fw p; fw=$(fw_kind)
+    [[ $fw == none ]] && { ok "no active firewall on this host - ports $HPORT and 80 are reachable"; return 0; }
+    for p in "$HPORT" 80; do
+        if ((DRY)); then echo "  [dry-run] $fw: would allow $p/tcp"; continue; fi
+        case $fw in
+            firewalld)
+                firewall-cmd --query-port="$p/tcp" >/dev/null 2>&1 && continue
+                if [[ $p == 443 ]] && firewall-cmd --query-service=https >/dev/null 2>&1; then continue; fi
+                if [[ $p == 80 ]] && firewall-cmd --query-service=http >/dev/null 2>&1; then continue; fi
+                firewall-cmd --permanent --add-port="$p/tcp" >/dev/null && firewall-cmd --add-port="$p/tcp" >/dev/null &&
+                    note "firewalld $p/tcp" ;;
+            ufw)
+                ufw status | grep -qE "^$p(/tcp)? +ALLOW" && continue
+                ufw allow "$p/tcp" >/dev/null && note "ufw $p/tcp" ;;
+        esac
+    done
+    ((DRY)) || ok "$fw: ports $HPORT and 80 open for Caddy (80 only sends people on to https)"
+    warn "If the Proxmox firewall is on for this VM/CT, allow tcp $HPORT and 80 there too (VM -> Firewall -> Add)."
+}
+close_firewall() {   # only what this script opened
+    [[ -f $STATE ]] || return 0
+    local kind p
+    while read -r kind p; do
+        case $kind in
+            firewalld) firewall-cmd --permanent --remove-port="$p" >/dev/null 2>&1; firewall-cmd --remove-port="$p" >/dev/null 2>&1
+                       ok "firewalld: closed $p again" ;;
+            ufw) ufw delete allow "$p" >/dev/null 2>&1; ok "ufw: closed $p again" ;;
+            selinux) setsebool -P "$p" off 2>/dev/null; ok "SELinux: $p off again" ;;
+        esac
+    done <"$STATE"
+    rm -f "$STATE"
+}
+selinux_allow() {   # Rocky/RHEL: SELinux stops a web server from connecting on to ControlYard unless allowed
+    command -v getenforce >/dev/null || return 0
+    [[ $(getenforce 2>/dev/null) == Enforcing ]] || return 0
+    local b=httpd_can_network_connect
+    getsebool "$b" 2>/dev/null | grep -q ' on$' && { ok "SELinux: Caddy may connect on to ControlYard ($b is on)"; return 0; }
+    if ((DRY)); then echo "  [dry-run] SELinux: would turn $b on"; return 0; fi
+    setsebool -P "$b" on && note "selinux $b" && ok "SELinux: $b turned on - Caddy may connect on to ControlYard"
+    command -v restorecon >/dev/null && restorecon -R "$(dirname "$CADDYFILE")" 2>/dev/null
+    return 0
+}
 root_crt() { echo "$CADDY_DATA/pki/authorities/local/root.crt"; }
 via_caddy() {   # [--from ADDR] curl through Caddy to NAME (at ADDR, default 127.0.0.1), checking its certificate where we can
     local at=127.0.0.1
@@ -218,7 +274,11 @@ check_through_caddy() {
         [[ $code == 200 ]] && break
         sleep 2   # a new certificate can take a moment
     done
-    [[ $code == 200 ]] || die "Through Caddy: HTTP ${code:-no answer} - look at: sudo journalctl -u caddy -n 30"
+    if [[ $code != 200 ]]; then
+        [[ $code == 502 && $(getenforce 2>/dev/null) == Enforcing ]] &&
+            warn "SELinux is enforcing - see what it blocked: sudo ausearch -m avc -ts recent | grep caddy"
+        die "Through Caddy: HTTP ${code:-no answer} - look at: sudo journalctl -u caddy -n 30"
+    fi
     if [[ $CERT == internal && -f $(root_crt) ]]; then ok "https://$NAME$([[ $HPORT != 443 ]] && echo ":$HPORT") answers through Caddy, its certificate checked"
     else ok "https://$NAME$([[ $HPORT != 443 ]] && echo ":$HPORT") answers through Caddy"; fi
 }
@@ -303,7 +363,9 @@ local)
     install_caddy
     put_cert_files
     write_caddyfile "$(make_block "https://127.0.0.1:$(kit_port)" '			tls_insecure_skip_verify')"
+    selinux_allow
     reload_caddy
+    open_firewall
     if ((DRY)); then
         echo "  [dry-run] .env: CY_TRUSTED_PROXY=host$([[ $DIRECT == close ]] && echo ", CY_BIND=127.0.0.1" || echo ", CY_BIND removed")"
     else
@@ -338,7 +400,9 @@ remote)
         mkdir -p /etc/caddy/controlyard && cp "$CA" /etc/caddy/controlyard/upstream.pem && chmod 644 /etc/caddy/controlyard/upstream.pem
     fi
     write_caddyfile "$(make_block "https://$REMOTE:$rport" '			tls_trusted_ca_certs /etc/caddy/controlyard/upstream.pem')"
+    selinux_allow
     reload_caddy
+    open_firewall
     if ((!DRY)); then
         code=""
         for _ in $(seq 1 20); do
@@ -379,6 +443,7 @@ status)
         ok "ControlYard's block in $CADDYFILE:"
         awk -v b="$BEGIN" -v e="$END" '$0 == b {on = 1; next} $0 == e {on = 0} on' "$CADDYFILE" | sed 's/^/        /'
     else warn "no ControlYard block in $CADDYFILE"; fi
+    echo "  firewall on this host: $(fw_kind)$([[ -f $STATE ]] && echo " - opened by this script: $(tr '\n' ' ' <"$STATE")")"
     if in_kit; then
         echo "${B}ControlYard${Z} ($KIT)"
         echo "  CY_TRUSTED_PROXY=$(getv CY_TRUSTED_PROXY)   CY_BIND=$(getv CY_BIND)   PORT=$(kit_port)"
@@ -403,6 +468,7 @@ and ControlYard goes back to being reached directly, as before")."
             ok "removed from $CADDYFILE"
         fi
     else warn "no ControlYard block in $CADDYFILE"; fi
+    ((DRY)) || close_firewall
     if in_kit && ((!DRY)); then
         setv CY_TRUSTED_PROXY ""; setv CY_BIND ""
         ok ".env: CY_TRUSTED_PROXY and CY_BIND removed"
