@@ -253,6 +253,42 @@ selinux_allow() {   # Rocky/RHEL: SELinux stops a web server from connecting on 
     command -v restorecon >/dev/null && restorecon -R "$(dirname "$CADDYFILE")" 2>/dev/null
     return 0
 }
+# ------------------------------------------------------------------ ControlYard's certificate (Caddy elsewhere)
+cert_names() {   # the names and IPs written in a certificate, one per line: "DNS:x" / "IP:y"
+    command -v openssl >/dev/null || return 0
+    openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr ',' '\n' |
+        sed 's/^ *//; s/IP Address:/IP:/' | grep -E '^(DNS|IP):'
+}
+server_name_for() {   # cert remote - "" when the remote address is in the certificate, else a name that is
+    local names; names=$(cert_names "$1")
+    [[ -z $names ]] && return 0                         # couldn't read it: let Caddy check the address
+    grep -qxF "IP:$2" <<<"$names" && return 0
+    grep -qxF "DNS:$2" <<<"$names" && return 0
+    grep -qx 'DNS:localhost' <<<"$names" && { echo localhost; return 0; }
+    grep -m1 '^DNS:[^*]' <<<"$names" | cut -d: -f2
+}
+diagnose_remote() {   # why Caddy got no good answer from ControlYard - one clear reason
+    local code names
+    code=$(curl -sk --noproxy "*" --max-time 8 -o /dev/null -w '%{http_code}' "https://$REMOTE:$rport/api/session")
+    if [[ $code != 200 ]]; then
+        echo "${R}This machine can't reach ControlYard at https://$REMOTE:$rport${Z} (it answered: ${code/000/nothing})."
+        echo "  - Is the Proxmox firewall of the ControlYard VM allowing tcp $rport from this machine?"
+        echo "  - On the ControlYard host: grep CY_BIND /opt/controlyard/.env - CY_BIND=127.0.0.1 lets only that host in."
+        echo "  - Is it the right address and port (--remote-port if the kit doesn't use 8443)?"
+        return
+    fi
+    if ! curl -s --noproxy "*" --max-time 8 --cacert "$CA" -o /dev/null --resolve "${SNI:-$REMOTE}:$rport:$REMOTE" \
+            "https://${SNI:-$REMOTE}:$rport/api/session" 2>/dev/null; then
+        names=$(cert_names "$CA" | tr '\n' ' ')
+        echo "${R}ControlYard answers, but not with the certificate in $CA${Z} (it names: ${names:-?})."
+        echo "  Copy it again from that ControlYard host - its certificate may have been made anew:"
+        echo "    sudo docker compose cp controlyard:/data/tls/cert.pem controlyard.pem   (in /opt/controlyard)"
+        return
+    fi
+    echo "${R}ControlYard and its certificate are fine from here, but Caddy still can't get through.${Z}"
+    echo "  Caddy's own reason: sudo journalctl -u caddy -n 30 --no-pager | grep -iE 'error|x509|dial'"
+    [[ $(getenforce 2>/dev/null) == Enforcing ]] && echo "  SELinux: sudo ausearch -m avc -ts recent | grep caddy"
+}
 root_crt() { echo "$CADDY_DATA/pki/authorities/local/root.crt"; }
 via_caddy() {   # [--from ADDR] curl through Caddy to NAME (at ADDR, default 127.0.0.1), checking its certificate where we can
     local at=127.0.0.1
@@ -399,7 +435,13 @@ remote)
     if ((!DRY)); then
         mkdir -p /etc/caddy/controlyard && cp "$CA" /etc/caddy/controlyard/upstream.pem && chmod 644 /etc/caddy/controlyard/upstream.pem
     fi
-    write_caddyfile "$(make_block "https://$REMOTE:$rport" '			tls_trusted_ca_certs /etc/caddy/controlyard/upstream.pem')"
+    SNI=$(server_name_for "$CA" "$REMOTE")
+    transport='			tls_trusted_ca_certs /etc/caddy/controlyard/upstream.pem'
+    if [[ -n $SNI ]]; then
+        transport+=$'\n'"			tls_server_name $SNI"
+        ok "ControlYard's certificate names $(cert_names "$CA" | tr '\n' ' ')- not $REMOTE: Caddy checks it as \"$SNI\""
+    fi
+    write_caddyfile "$(make_block "https://$REMOTE:$rport" "$transport")"
     selinux_allow
     reload_caddy
     open_firewall
@@ -410,7 +452,7 @@ remote)
         done
         case $code in
             200) ok "ControlYard answers through Caddy - Caddy checked ControlYard's certificate" ;;
-            502) die "Caddy can't reach ControlYard, or its certificate doesn't match - is $REMOTE the IP in its certificate (setup.sh's 'host IP'), and port $rport open to this machine?" ;;
+            502) diagnose_remote; exit 1 ;;
             *) die "Through Caddy: HTTP ${code:-no answer} - look at: sudo journalctl -u caddy -n 30" ;;
         esac
         show_root_ca
